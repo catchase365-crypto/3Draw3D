@@ -31,7 +31,8 @@
             position: absolute;
             top: 15px;
             right: 15px;
-            z-index: 100;
+            z-index: 110;
+            pointer-events: auto;
             background: rgba(0, 0, 0, 0.6);
             color: white;
             border: 1px solid rgba(255, 255, 255, 0.3);
@@ -54,29 +55,31 @@
             left: 0;
             width: 100%;
             height: 100%;
-            pointer-events: none; /* 让点击穿透空白区域 */
+            pointer-events: none; 
             z-index: 10;
             display: flex;
             flex-direction: column;
             padding: 15px;
             box-sizing: border-box;
-            overflow-y: auto; /* 允许面板内部滚动 */
-            transition: transform 0.3s ease;
+            overflow: hidden; /* 防止主容器滚动影响按钮 */
         }
 
-        /* 面板隐藏状态 */
-        #ui-container.hidden {
+        /* 仅隐藏面板内容，保留按钮可见 */
+        #ui-container.hidden .panel-group {
             transform: translateX(-120%);
         }
 
         .panel-group {
             width: 320px;
-            max-width: 100%; /* 适配小屏幕 */
-            pointer-events: auto; /* 恢复交互 */
+            max-width: 100%; 
+            height: 100%;
+            overflow-y: auto; /* 滚动移至此处 */
+            pointer-events: auto; 
             display: flex;
             flex-direction: column;
             gap: 10px;
-            padding-bottom: 20px; /* 底部留白 */
+            padding-bottom: 20px; 
+            transition: transform 0.3s ease;
         }
 
         .panel {
@@ -307,11 +310,10 @@
 </head>
 <body>
 
-    <button id="toggle-ui-btn">👁️</button>
-
     <div id="three-container"></div>
 
     <div id="ui-container">
+        <button id="toggle-ui-btn">👁️</button>
         <div class="panel-group">
             
             <!-- 材质与控制 -->
@@ -366,6 +368,7 @@
                 <button class="action-btn" id="undo-btn">↩ 撤销</button>
                 <button class="action-btn" id="clear-btn">🗑️ 清空</button>
                 <button class="action-btn" id="export-btn">💾 导出</button>
+                <div id="ar-btn-container" style="flex:1; min-width:80px;"></div>
             </div>
 
             <!-- 画布区域 -->
@@ -388,9 +391,10 @@
         import * as THREE from 'three';
         import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
         import { OBJExporter } from 'three/addons/exporters/OBJExporter.js';
+        import { ARButton } from 'three/addons/webxr/ARButton.js';
 
         // --- 全局变量 ---
-        let scene, camera, renderer, objectGroup, controls;
+        let scene, camera, renderer, objectGroup, controls, gridHelper;
         let drawingCanvas, ctx;
         let isDrawing = false;
         
@@ -404,6 +408,16 @@
         let strokes = []; 
         let currentStrokePoints = [];
         
+        // AR 交互变量
+        let arTouchState = {
+            initialScale: 1,
+            initialDistance: 0,
+            initialMidpoint: new THREE.Vector2(),
+            initialObjPos: new THREE.Vector3(),
+            lastPos: new THREE.Vector2(),
+            isDragging: false
+        };
+
         let appState = {
             type: 'standard', 
             color: '#ffffff', // 初始颜色
@@ -666,6 +680,73 @@
             });
 
             document.getElementById('export-btn').addEventListener('click', exportToOBJ);
+
+            // --- XR 专用手势逻辑 ---
+            const handleXRMove = (e) => {
+                if (!renderer.xr.isPresenting || e.target.closest('.panel')) return;
+                
+                if (e.touches.length === 1) {
+                    // 视角关联旋转：基于当前相机朝向旋转物体
+                    const touch = e.touches[0];
+                    const moveX = (touch.pageX - arTouchState.lastPos.x) * 0.006;
+                    const moveY = (touch.pageY - arTouchState.lastPos.y) * 0.006;
+
+                    const right = new THREE.Vector3().setFromMatrixColumn(camera.matrix, 0);
+                    const up = new THREE.Vector3(0, 1, 0);
+                    
+                    objectGroup.rotateOnWorldAxis(up, moveX);
+                    objectGroup.rotateOnWorldAxis(right, moveY);
+                    
+                    arTouchState.lastPos.set(touch.pageX, touch.pageY);
+                } else if (e.touches.length === 2) {
+                    // 智能空间位移：物体随手势在相机平面的投影方向移动
+                    const t1 = e.touches[0];
+                    const t2 = e.touches[1];
+                    const dist = Math.hypot(t1.pageX - t2.pageX, t1.pageY - t2.pageY);
+                    const midX = (t1.pageX + t2.pageX) / 2;
+                    const midY = (t1.pageY + t2.pageY) / 2;
+
+                    // 1. 缩放逻辑
+                    const scaleFactor = dist / arTouchState.initialDistance;
+                    const newScale = arTouchState.initialScale * scaleFactor;
+                    objectGroup.scale.set(newScale, newScale, newScale);
+
+                    // 2. 空间平移逻辑 (计算相机空间的 Right 和 Up 向量)
+                    // 灵敏度随物体缩放倍率动态调整，保证手感一致
+                    const sensitivity = 0.0015 * (1 / arTouchState.initialScale);
+                    const dx = (midX - arTouchState.initialMidpoint.x) * sensitivity * arTouchState.initialScale;
+                    const dy = (midY - arTouchState.initialMidpoint.y) * sensitivity * arTouchState.initialScale;
+
+                    const vRight = new THREE.Vector3().setFromMatrixColumn(camera.matrix, 0);
+                    const vUp = new THREE.Vector3().setFromMatrixColumn(camera.matrix, 1);
+                    
+                    const moveVec = new THREE.Vector3()
+                        .addScaledVector(vRight, dx)
+                        .addScaledVector(vUp, -dy);
+
+                    objectGroup.position.copy(arTouchState.initialObjPos).add(moveVec);
+                }
+            };
+
+            window.addEventListener('touchstart', (e) => {
+                if (!renderer.xr.isPresenting || e.target.closest('.panel')) return;
+                if (e.touches.length === 1) {
+                    arTouchState.lastPos.set(e.touches[0].pageX, e.touches[0].pageY);
+                } else if (e.touches.length === 2) {
+                    arTouchState.initialDistance = Math.hypot(
+                        e.touches[0].pageX - e.touches[1].pageX, 
+                        e.touches[0].pageY - e.touches[1].pageY
+                    );
+                    arTouchState.initialScale = objectGroup.scale.x;
+                    arTouchState.initialMidpoint.set(
+                        (e.touches[0].pageX + e.touches[1].pageX) / 2,
+                        (e.touches[0].pageY + e.touches[1].pageY) / 2
+                    );
+                    arTouchState.initialObjPos.copy(objectGroup.position);
+                }
+            }, { passive: false });
+
+            window.addEventListener('touchmove', handleXRMove, { passive: false });
         }
 
         // --- Logic Functions ---
@@ -958,6 +1039,7 @@
             renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true });
             renderer.setSize(window.innerWidth, window.innerHeight);
             renderer.setPixelRatio(window.devicePixelRatio);
+            renderer.xr.enabled = true;
             renderer.toneMapping = THREE.ACESFilmicToneMapping;
             renderer.toneMappingExposure = 1.0;
             container.appendChild(renderer.domElement);
@@ -978,7 +1060,7 @@
             orangeLight.position.set(20, -10, 10);
             scene.add(orangeLight);
 
-            const gridHelper = new THREE.GridHelper(40, 40, 0x333333, 0x111111);
+            gridHelper = new THREE.GridHelper(40, 40, 0x333333, 0x111111);
             gridHelper.position.y = -15; 
             scene.add(gridHelper);
             
@@ -995,12 +1077,61 @@
             });
 
             function animate() {
-                requestAnimationFrame(animate);
-                controls.update();
-                if(selectionBox) selectionBox.update();
-                renderer.render(scene, camera);
+                renderer.setAnimationLoop(() => {
+                    if (!renderer.xr.isPresenting) {
+                        controls.update();
+                    }
+                    if(selectionBox) selectionBox.update();
+                    renderer.render(scene, camera);
+                });
             }
             animate();
+
+            // 初始化 AR 按钮
+            const arButton = ARButton.createButton(renderer, { 
+                requiredFeatures: ['local-floor'],
+                optionalFeatures: ['dom-overlay'],
+                domOverlay: { root: document.getElementById('ui-container') }
+            });
+            
+            if (arButton) {
+                // 自定义 AR 按钮样式以匹配现有 UI
+                arButton.style.position = 'static';
+                arButton.style.display = 'block';
+                arButton.style.width = '100%';
+                arButton.style.height = '100%';
+                arButton.style.padding = '0';
+                arButton.style.fontSize = '13px';
+                arButton.style.background = '#9b59b6';
+                arButton.style.color = 'white';
+                arButton.style.border = 'none';
+                arButton.style.borderRadius = '8px';
+                arButton.style.cursor = 'pointer';
+                arButton.style.opacity = '1';
+                arButton.innerHTML = '🕶️ AR 预览';
+                
+                document.getElementById('ar-btn-container').appendChild(arButton);
+
+                renderer.xr.addEventListener('sessionstart', () => {
+                    if (gridHelper) gridHelper.visible = false;
+                    objectGroup.position.set(0, -0.5, -1.5); // 调整初始位置到视野中心下方
+                    objectGroup.scale.set(0.05, 0.05, 0.05); // 进一步缩小，适合桌面空间
+                    objectGroup.rotation.set(0, 0, 0); // 重置旋转
+                });
+                
+                renderer.xr.addEventListener('sessionend', () => {
+                    if (gridHelper) gridHelper.visible = true;
+                    objectGroup.position.set(0, 0, 0);
+                    objectGroup.scale.set(1, 1, 1);
+                    
+                    // 修复：确保 UI 容器在退出 AR 后重新显示并恢复布局
+                    const uiContainer = document.getElementById('ui-container');
+                    uiContainer.style.display = 'flex';
+                    if (uiVisible) {
+                        uiContainer.classList.remove('hidden');
+                    }
+                });
+            }
         }
 
     </script>
